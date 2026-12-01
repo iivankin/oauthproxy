@@ -6,8 +6,10 @@ import { dirname, join } from "node:path";
 import { SessionBindings } from "../session-bindings.ts";
 import { resetCreditsSchema, consumeResetResultSchema, type ConsumeReset } from "./resets.ts";
 import { tokenUsageSchema, type TokenUsage } from "./token-usage.ts";
+import { catalogPrograms, hasCyberGrant, modelAccess, verifiedCyberAccess, type CyberAccess, type CyberProgram } from "./cyber.ts";
 
 export class SelectionError extends Error {}
+type AccessSelection = { cyber?: CyberProgram; keepAccount?: boolean };
 const permanentRefreshCodes = new Set(["invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"]);
 
 function permanentRefreshFailure(error: unknown) {
@@ -29,6 +31,7 @@ export class Accounts {
   private readonly usageCache = new Map<string, { at: number; value: Usage }>();
   private readonly modelCache = new Map<string, { at: number; value: Catalog }>();
   private readonly tokenUsageCache = new Map<string, { at: number; value: TokenUsage | null }>();
+  private readonly cyberCache = new Map<string, { expiresAt: number; value: Promise<CyberAccess> }>();
   private readonly limitedUntil = new Map<string, number>();
   readonly bindings: SessionBindings;
   constructor(readonly store: AccountStore, readonly transport: Transport) {
@@ -48,6 +51,7 @@ export class Accounts {
     this.usageCache.delete(account.id);
     this.modelCache.delete(account.id);
     this.tokenUsageCache.delete(account.id);
+    this.cyberCache.delete(account.id);
     this.limitedUntil.delete(account.id);
     return { id: account.id, name: account.name, accountId: account.accountId };
   }
@@ -63,6 +67,7 @@ export class Accounts {
       this.usageCache.delete(id);
       this.modelCache.delete(id);
       this.tokenUsageCache.delete(id);
+      this.cyberCache.delete(id);
       this.limitedUntil.delete(id);
     }
     return removed;
@@ -132,6 +137,26 @@ export class Accounts {
     }
   }
 
+  cyberAccess(id: string): Promise<CyberAccess> {
+    const cached = this.cyberCache.get(id);
+    if (cached && Date.now() < cached.expiresAt) return cached.value;
+    const value = this.authorized(id, account => this.transport.get(this.transport.endpoints.verifiedAccess, account))
+      .then(verifiedCyberAccess, (): CyberAccess => "unavailable")
+      .then(access => {
+        const entry = this.cyberCache.get(id);
+        if (entry?.value === value) entry.expiresAt = Date.now() + (access === "unavailable" ? 30_000 : 300_000);
+        return access;
+      });
+    this.cyberCache.set(id, { expiresAt: Infinity, value });
+    return value;
+  }
+
+  async supportsCyber(id: string, model: string, cyber: CyberProgram) {
+    if (!hasCyberGrant(await this.cyberAccess(id), cyber)) return false;
+    const entry = (await this.models(id)).models.find(entry => entry.slug === model);
+    return modelAccess(entry?.available_access_programs)?.cyber.includes(cyber) === true;
+  }
+
   async resetCredits(id: string) {
     return resetCreditsSchema.parse(await this.authorized(id, account =>
       this.transport.get(this.transport.endpoints.resetCredits, account)));
@@ -145,13 +170,20 @@ export class Accounts {
     return result;
   }
 
-  async choose(model?: string, sessionId?: string, excluded: ReadonlySet<string> = new Set()) {
-    if (sessionId && model) return this.bindings.select(sessionId, model, preferredId => this.pick(model, preferredId, excluded));
-    return this.pick(model, undefined, excluded);
+  async choose(model?: string, sessionId?: string, excluded: ReadonlySet<string> = new Set(),
+    access: AccessSelection = {}) {
+    if (sessionId && model) return this.bindings.select(sessionId, model, preferredId => {
+      if (access.keepAccount && !preferredId)
+        throw new SelectionError("Cannot identify the Codex account for this continuation; start a new chat");
+      return this.pick(model, preferredId, excluded, access);
+    });
+    return this.pick(model, undefined, excluded, access);
   }
 
-  private async pick(model?: string, preferredId?: string, excluded: ReadonlySet<string> = new Set()) {
-    const accounts = (await this.store.read()).accounts.filter(account => !account.disabled && !excluded.has(account.id));
+  private async pick(model?: string, preferredId?: string, excluded: ReadonlySet<string> = new Set(),
+    { cyber, keepAccount }: AccessSelection = {}) {
+    const accounts = (await this.store.read()).accounts.filter(account =>
+      !account.disabled && !excluded.has(account.id) && (!keepAccount || preferredId === account.id));
     let preferredFailed = false;
     const candidates = await Promise.all(accounts.map(async account => {
       if ((this.limitedUntil.get(account.id) ?? 0) > Date.now()) return undefined;
@@ -160,7 +192,9 @@ export class Accounts {
         if (account.id === preferredId && typeof usage.rate_limit?.allowed !== "boolean")
           throw new SelectionError("Bound account quota is unknown");
         if (!usageAllowed(usage, model)) return undefined;
-        if (model && !(await this.models(account.id)).models.some(m => m.slug === model)) return undefined;
+        if (model && cyber) {
+          if (!await this.supportsCyber(account.id, model, cyber)) return undefined;
+        } else if (model && !(await this.models(account.id)).models.some(m => m.slug === model)) return undefined;
         return account.id;
       } catch {
         preferredFailed ||= account.id === preferredId;
@@ -170,7 +204,11 @@ export class Accounts {
     }));
     if (preferredFailed) throw new SelectionError("Cannot verify the bound account quota/model");
     const eligible = candidates.filter((id): id is string => id !== undefined);
-    if (!eligible.length) throw new SelectionError("No account with verified available quota/model; check accounts usage");
+    if (!eligible.length) {
+      if (keepAccount) throw new SelectionError("This chat’s account cannot serve the requested mode; start a new chat");
+      if (cyber) throw new SelectionError(`No Codex account with verified ${cyber} access and available quota for this model`);
+      throw new SelectionError("No account with verified available quota/model; check accounts usage");
+    }
     if (preferredId && eligible.includes(preferredId)) return preferredId;
     return eligible[randomInt(eligible.length)]!;
   }
@@ -212,10 +250,31 @@ export class Accounts {
     const accounts = (await this.store.read()).accounts.filter(a => !a.disabled);
     const models = new Map<string, Catalog["models"][number]>();
     const errors: { accountId: string; error: string }[] = [];
-    await Promise.all(accounts.map(async account => {
-      try { for (const model of (await this.models(account.id)).models) models.set(model.slug, model); }
-      catch { errors.push({ accountId: account.id, error: "Catalog unavailable" }); }
+    const catalogs = await Promise.all(accounts.map(async account => {
+      try {
+        const catalog = await this.models(account.id);
+        const advertisesDaybreak = catalog.models.some(model =>
+          modelAccess(model.available_access_programs)?.cyber.some(program => program.startsWith("daybreak_")));
+        const access = advertisesDaybreak ? await this.cyberAccess(account.id) : "none";
+        return { catalog, access };
+      } catch {
+        errors.push({ accountId: account.id, error: "Catalog unavailable" });
+        return undefined;
+      }
     }));
+    for (const result of catalogs) {
+      if (!result) continue;
+      for (const model of result.catalog.models) {
+        const current = modelAccess(model.available_access_programs);
+        const previous = modelAccess(models.get(model.slug)?.available_access_programs);
+        models.set(model.slug, current || previous ? {
+          ...model, available_access_programs: {
+            ...previous, ...current,
+            cyber: [...new Set([...(previous?.cyber ?? []), ...catalogPrograms(current?.cyber ?? [], result.access)])],
+          },
+        } : model);
+      }
+    }
     return { models: [...models.values()].sort((a, b) => a.slug.localeCompare(b.slug)), errors };
   }
 }

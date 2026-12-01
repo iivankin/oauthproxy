@@ -6,6 +6,7 @@ import { Stats } from "../stats.ts";
 import { sessionId as extractSessionId, MISSING_SESSION } from "../session-id.ts";
 import { responseError } from "../responses-events.ts";
 import { quotaFailover } from "../quota-failover.ts";
+import { cyberSelectionSchema, daybreakProgram, hasAccountContext } from "./cyber.ts";
 
 const requestSchema = z.object({
   model: z.string().min(1), input: z.union([z.string(), z.array(z.unknown())]), stream: z.literal(true),
@@ -19,13 +20,18 @@ export async function streamResponses(accounts: Accounts, request: Request, stat
   try { raw = JSON.parse(body); } catch { return proxyError(400, "Invalid JSON"); }
   const parsed = requestSchema.safeParse(raw);
   if (!parsed.success) return proxyError(400, "SSE requires model, input and stream: true");
+  const selection = cyberSelectionSchema.safeParse(raw);
+  if (!selection.success) return proxyError(400, "Invalid access_programs.cyber");
+  const program = selection.data.access_programs?.cyber;
+  const cyber = daybreakProgram(program);
+  const keepAccount = program !== undefined && hasAccountContext(parsed.data.input, parsed.data.previous_response_id);
   const sessionId = extractSessionId(request.headers, raw);
   if (!sessionId) { console.warn(`[codex] ${MISSING_SESSION}`); return proxyError(400, MISSING_SESSION); }
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(600_000)]);
   signal.throwIfAborted();
   const response = await quotaFailover({
-    retry: Array.isArray(parsed.data.input) && !parsed.data.previous_response_id,
-    choose: excluded => accounts.choose(parsed.data.model, sessionId, excluded),
+    retry: !keepAccount && Array.isArray(parsed.data.input) && !parsed.data.previous_response_id,
+    choose: excluded => accounts.choose(parsed.data.model, sessionId, excluded, { cyber, keepAccount }),
     async execute(id) {
       try { return await stats.http("Codex", id, signal, () => accounts.authorized(id, account =>
         accounts.transport.responses(account, body, request.headers, sessionId, signal))); }

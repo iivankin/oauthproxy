@@ -1,5 +1,5 @@
 export const dashboardResetsScript = `
-  for (const details of document.querySelectorAll(".reset-credits")) {
+  const bindQuotaResets = (scope = document) => scope.querySelectorAll(".reset-credits").forEach(details => {
     const summary = details.querySelector("summary");
     const select = details.querySelector("select");
     const button = details.querySelector("button");
@@ -10,7 +10,6 @@ export const dashboardResetsScript = `
     let loading = false;
     details.addEventListener("toggle", async () => {
       if (!details.open || loaded || loading || !token || details.dataset.disabled) return;
-      busy = true;
       loading = true;
       output.textContent = "Loading…";
       try {
@@ -46,6 +45,7 @@ export const dashboardResetsScript = `
       const chosen = select.selectedOptions[0];
       if (!confirm("Use " + chosen.textContent + " for " + details.dataset.accountLabel + "?" + (chosen.title ? "\\n" + chosen.title : ""))) return;
       button.disabled = true;
+      details.dataset.pending = "";
       output.textContent = "Applying…";
       try {
         // Keep the idempotency key after an ambiguous failure, including across page reloads.
@@ -70,11 +70,19 @@ export const dashboardResetsScript = `
         if (result.next_available_at) output.textContent += " · available " + localTime(result.next_available_at);
         if (result.code === "unavailable") { button.disabled = false; return; }
         if (result.code !== "cooldown") sessionStorage.removeItem(key);
-        setTimeout(() => location.reload(), 1800);
+        setTimeout(() => {
+          details.open = false;
+          loaded = false;
+          select.hidden = true;
+          void refreshDashboard(true);
+        }, 1800);
       } catch (error) {
         output.textContent = error.message;
         button.disabled = false;
+      } finally {
+        delete details.dataset.pending;
       }
     });
-  }
+  });
+  bindQuotaResets();
 `;

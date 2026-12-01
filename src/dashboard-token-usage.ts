@@ -88,7 +88,7 @@ export const tokenUsageStyles = `
 `;
 
 export const tokenUsageScript = `
-  for (const section of document.querySelectorAll("[data-activity]")) {
+  const bindTokenUsage = (scope = document) => scope.querySelectorAll("[data-activity]").forEach(section => {
     const views = JSON.parse(section.dataset.activity);
     for (const button of section.querySelectorAll("[data-view]")) {
       button.addEventListener("click", () => {
@@ -102,5 +102,6 @@ export const tokenUsageScript = `
         }
       });
     }
-  }
+  });
+  bindTokenUsage();
 `;

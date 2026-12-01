@@ -23,6 +23,8 @@ export function tokens(accountId: string, expiresIn = 3600) {
 export async function fixture(config: { key?: string | null } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "oauth-proxy-test-"));
   const usage = new Map<string, unknown>();
+  const verifiedAccess = new Map<string, unknown>();
+  const modelPrograms = new Map<string, string[]>();
   const frames: string[] = [];
   const handshakes: IncomingHttpHeaders[] = [];
   const calls: { path: string; headers: IncomingHttpHeaders; body: string }[] = [];
@@ -48,13 +50,21 @@ export async function fixture(config: { key?: string | null } = {}) {
         return;
       }
       const path = new URL(req.url).pathname;
+      const credential = req.headers.get("authorization") ?? "";
       calls.push({ path, headers: Object.fromEntries(req.headers), body: await req.text() });
       if (path === "/responses") return options.onResponses(req);
       if (path === "/usage") return Response.json(usage.get(req.headers.get("authorization") ?? "") ?? { rate_limit: { allowed: true, limit_reached: false } });
       if (path === "/token-usage") return options.onTokenUsage(req);
       if (path === "/reset-credits") return Response.json(options.resetCredits);
       if (path === "/reset-credits/consume") return options.onConsumeReset();
-      if (path === "/models") return Response.json({ models: options.models.map(slug => ({ slug, display_name: "Test", future: { preserved: true } })) });
+      if (path === "/verified-access") {
+        const access = verifiedAccess.get(credential);
+        return access instanceof Response ? access.clone() : Response.json(access ?? { programs: [] });
+      }
+      if (path === "/models") return Response.json({ models: options.models.map(slug => ({
+        slug, display_name: "Test", future: { preserved: true },
+        ...(modelPrograms.has(credential) && { available_access_programs: { cyber: modelPrograms.get(credential) } }),
+      })) });
       if (path === "/oauth/token") {
         if (options.refreshError) return Response.json({ error: "invalid_grant" }, { status: 400 });
         return Response.json({ ...tokens("a"), access_token: "a-refreshed", refresh_token: "a-refresh-rotated" });
@@ -77,7 +87,7 @@ export async function fixture(config: { key?: string | null } = {}) {
     },
   });
   const base = `http://127.0.0.1:${upstream.port}`;
-  const transport = new Transport({ issuer: base, usage: `${base}/usage`, tokenUsage: `${base}/token-usage`, resetCredits: `${base}/reset-credits`, models: `${base}/models`,
+  const transport = new Transport({ issuer: base, usage: `${base}/usage`, tokenUsage: `${base}/token-usage`, resetCredits: `${base}/reset-credits`, models: `${base}/models`, verifiedAccess: `${base}/verified-access`,
     responses: `${base.replace("http", "ws")}/responses`, responsesHttp: `${base}/responses` });
   const accounts = new Accounts(new AccountStore(join(directory, "codex-accounts.json")), transport);
   const a = await accounts.add(tokens("a"), "A");
@@ -97,7 +107,7 @@ export async function fixture(config: { key?: string | null } = {}) {
   }, "https://mock.invalid", "https://mock.invalid/token", new HistoryStore(join(directory, "cas"))));
   const proxy = serve(claude, "127.0.0.1", 0, config.key === null ? undefined : config.key ?? "local-key", accounts);
   const url = proxy.url.toString();
-  return { accounts, transport, a, b, directory, options, usage, calls, frames, handshakes, upstreamSockets, events,
+  return { accounts, transport, a, b, directory, options, usage, verifiedAccess, modelPrograms, calls, frames, handshakes, upstreamSockets, events,
     url, wsUrl: `${url.replace("http", "ws")}v1/responses`,
     async close() {
       await proxy.stop();

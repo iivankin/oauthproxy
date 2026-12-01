@@ -5,5 +5,8 @@ export const dashboardTimeScript = `
       year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short",
     }) : "Unknown";
   };
-  for (const time of document.querySelectorAll("time[datetime]")) time.textContent = localTime(time.dateTime);
+  const formatTimes = (scope = document) => {
+    for (const time of scope.querySelectorAll("time[datetime]")) time.textContent = localTime(time.dateTime);
+  };
+  formatTimes();
 `;

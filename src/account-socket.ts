@@ -4,12 +4,16 @@ import { MAX_PAYLOAD, connectUpstream } from "./codex/websocket.ts";
 type Frame = string | Buffer;
 type Upstream = Awaited<ReturnType<typeof connectUpstream>>;
 type Options = {
-  choose(model: string | undefined, excluded: ReadonlySet<string>): Promise<string>;
+  choose(model: string | undefined, excluded: ReadonlySet<string>, request: Record<string, unknown>): Promise<string>;
   connect(account: string, signal: AbortSignal): Promise<Upstream>;
   error(cause: unknown): Response;
   quota(event: unknown): boolean;
+  routeCreate?(request: Record<string, unknown>, account: string, quotaEnded: boolean): Promise<string | Response | undefined>;
+  canRetryCreate?(request: Record<string, unknown>): boolean;
 };
 type Pending = { frame: Frame; started: boolean; attempted: Set<string> };
+const terminal = new Set(["response.completed", "response.done", "response.failed", "response.incomplete",
+  "response.cancelled", "response.canceled", "error"]);
 
 function event(frame: Frame): Record<string, unknown> {
   try {
@@ -19,8 +23,8 @@ function event(frame: Frame): Record<string, unknown> {
   return {};
 }
 
-// The upstream connection, not a logical conversation/model/stream_id, owns
-// WS account affinity. Warmup happens before any response.create is received.
+// WS affinity belongs to the upstream connection. A new request can require
+// a different account after warmup or after confirmed quota exhaustion.
 export class AccountSocket implements SocketRelay {
   private client?: RelayClient;
   private quotaEnded = false;
@@ -61,24 +65,57 @@ export class AccountSocket implements SocketRelay {
     // Bound and serialize frames while a quota-triggered replacement connects.
     this.queue = this.queue.then(async () => {
       if (this.ended) return;
-      if (this.quotaEnded) await this.replace(frame, new Set([this.account]));
-      if (!this.ended) { this.remember(frame); this.upstream.relay.send(frame); }
+      const request = event(frame);
+      if (request.type === "response.create" && this.options.routeCreate && !await this.route(request)) return;
+      if (this.quotaEnded) {
+        if (this.options.canRetryCreate?.(request) === false) {
+          await this.emitError(Response.json({ error: { type: "proxy_error",
+            message: "Cannot switch account for this continuation; start a new chat" } }, { status: 409 }), request.stream_id);
+          return;
+        }
+        await this.replace(frame, new Set([this.account]));
+      }
+      if (!this.ended) { this.remember(frame, request); this.upstream.relay.send(frame); }
     }).catch(async cause => {
       if (this.ended) return;
-      const response = this.options.error(cause);
-      const raw = await response.text();
-      let error: unknown;
-      try { error = JSON.parse(raw).error; } catch { /* Non-JSON errors retain their raw message. */ }
-      const streamId = event(frame).stream_id;
-      this.emit({ type: "error", status: response.status, error: error ?? { type: "upstream_error", message: raw },
-        headers: Object.fromEntries(response.headers), ...(streamId !== undefined && { stream_id: streamId }) });
+      await this.emitError(this.options.error(cause), event(frame).stream_id);
       // No replay and no credential rotation for ordinary account/transport errors.
       this.close(1011, "Upstream account or connection failed");
     }).finally(() => { this.pendingBytes -= size; });
   }
 
-  private remember(frame: Frame) {
-    const request = event(frame);
+  private async route(request: Record<string, unknown>) {
+    try {
+      const target = await this.options.routeCreate?.(request, this.account, this.quotaEnded);
+      if (this.ended) return false;
+      if (target instanceof Response) {
+        await this.emitError(target, request.stream_id);
+        return false;
+      }
+      if (target && target !== this.account) {
+        if (this.requests.size > 0) {
+          await this.emitError(Response.json({ error: { type: "proxy_error",
+            message: "Wait for the active WebSocket response before switching accounts" } }, { status: 409 }), request.stream_id);
+          return false;
+        }
+        await this.switchAccount(target, "Access program changed");
+      }
+      return !this.ended;
+    } catch (cause) {
+      if (!this.ended) await this.emitError(this.options.error(cause), request.stream_id);
+      return false;
+    }
+  }
+
+  private async emitError(response: Response, streamId: unknown) {
+    const raw = await response.text();
+    let error: unknown;
+    try { error = JSON.parse(raw).error; } catch { /* Non-JSON errors retain their raw message. */ }
+    this.emit({ type: "error", status: response.status, error: error ?? { type: "upstream_error", message: raw },
+      headers: Object.fromEntries(response.headers), ...(streamId !== undefined && { stream_id: streamId }) });
+  }
+
+  private remember(frame: Frame, request: Record<string, unknown>) {
     if (request.type !== "response.create") return;
     const key = JSON.stringify(request.stream_id ?? null);
     // Concurrent untagged creates cannot be safely correlated to a rejection.
@@ -102,7 +139,8 @@ export class AccountSocket implements SocketRelay {
     const request = key === undefined ? undefined : this.requests.get(key);
     if (request && this.options.quota(payload)) {
       const original = event(request.frame);
-      if (!request.started && this.requests.size === 1 && Array.isArray(original.input) && !original.previous_response_id) {
+      if (!request.started && this.requests.size === 1 && Array.isArray(original.input) && !original.previous_response_id &&
+          this.options.canRetryCreate?.(original) !== false) {
         // Suppress only a confirmed rejection of a self-contained, unstarted
         // request. Never replay concurrent or partially delivered generations.
         request.started = true;
@@ -123,7 +161,7 @@ export class AccountSocket implements SocketRelay {
     }
     if (request) request.started = true;
     else for (const pending of this.requests.values()) pending.started = true;
-    if (key !== undefined && ["response.completed", "response.done", "response.failed", "error"].includes(String(payload.type))) this.forget(key);
+    if (key !== undefined && terminal.has(String(payload.type))) this.forget(key);
     return this.deliver(frame);
   }
 
@@ -137,13 +175,17 @@ export class AccountSocket implements SocketRelay {
 
   private async replace(frame: Frame, excluded: ReadonlySet<string>) {
     const request = event(frame);
-    const account = await this.options.choose(typeof request.model === "string" ? request.model : undefined, excluded);
+    const account = await this.options.choose(typeof request.model === "string" ? request.model : undefined, excluded, request);
+    return this.switchAccount(account, "Quota exhausted");
+  }
+
+  private async switchAccount(account: string, reason: string) {
     const upstream = await this.options.connect(account, this.abort.signal);
     if (this.ended) { upstream.socket.terminate(); return; }
     // A planned replacement must not propagate the old upstream's close to
     // the still-live downstream. IDs are passed unchanged, not reconstructed.
     this.upstream.relay.detach();
-    this.upstream.socket.close(1000, "Quota exhausted");
+    this.upstream.socket.close(1000, reason);
     this.account = account;
     this.upstream = upstream;
     this.quotaEnded = false;

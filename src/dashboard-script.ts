@@ -1,14 +1,15 @@
 import { dashboardResetsScript } from "./dashboard-resets.ts";
+import { dashboardRefreshScript } from "./dashboard-refresh.ts";
 import { dashboardTimeScript } from "./dashboard-time.ts";
 import { tokenUsageScript } from "./dashboard-token-usage.ts";
 
 export const dashboardScript = `(() => {
   const root = document.querySelector("main[data-api-key]");
   const token = root?.dataset.apiKey || "";
-  let busy = false;
   let claudeFlow = null;
   let codexFlow = null;
   let codexTimer = null;
+  let codexChecking = false;
   let chatgptFlow = null;
 
   const byId = id => document.getElementById(id);
@@ -35,24 +36,29 @@ export const dashboardScript = `(() => {
   ${tokenUsageScript}
   ${dashboardResetsScript}
 
-  for (const button of document.querySelectorAll(".delete-account")) {
+  const bindDeletes = (scope = document) => scope.querySelectorAll(".delete-account").forEach(button => {
     button.addEventListener("click", async () => {
       if (!token || button.disabled) return;
       if (!confirm("Delete " + button.dataset.accountLabel + " from this proxy?")) return;
-      busy = true;
       button.disabled = true;
+      button.dataset.pending = "";
       const output = byId("account-action-status");
       output.textContent = "";
       try {
         await request("/admin/" + button.dataset.provider + "/accounts/" + encodeURIComponent(button.dataset.accountId), { method: "DELETE" });
-        location.reload();
       } catch (error) {
         output.textContent = error.message;
         button.disabled = false;
-        busy = false;
+        return;
+      } finally {
+        delete button.dataset.pending;
       }
+      void refreshAccounts();
     });
-  }
+  });
+  bindDeletes();
+
+  ${dashboardRefreshScript}
 
   const modelsButton = byId("models-toggle");
   const modelsList = byId("models-list");
@@ -65,7 +71,10 @@ export const dashboardScript = `(() => {
     }
     modelsList.hidden = false;
     modelsButton.textContent = "Hide models";
-    if (modelsLoaded) return;
+    void loadModels();
+  });
+  const loadModels = async () => {
+    if (modelsLoaded || modelsButton.disabled) return;
     modelsButton.disabled = true;
     modelsList.textContent = "Loading…";
     const providers = [
@@ -104,10 +113,23 @@ export const dashboardScript = `(() => {
     }
     modelsLoaded = true;
     modelsButton.disabled = false;
-  });
+  };
+  const refreshAccounts = () => {
+    modelsLoaded = false;
+    if (!modelsList.hidden) void loadModels();
+    return refreshDashboard(true);
+  };
+  const finishOAuth = (provider, data, input) => {
+    const link = byId(provider + "-oauth-link");
+    link.hidden = true;
+    link.removeAttribute("href");
+    byId(provider + "-oauth-complete").disabled = true;
+    if (input) byId(input).value = "";
+    status(provider, accountLabel(data));
+    void refreshAccounts();
+  };
 
   byId("claude-oauth-start").addEventListener("click", async () => {
-    busy = true;
     status("claude", "Starting…");
     try {
       claudeFlow = await post("/admin/claude/oauth/start", { name: byId("claude-account-name").value.trim() || undefined });
@@ -117,7 +139,6 @@ export const dashboardScript = `(() => {
       byId("claude-oauth-complete").disabled = false;
       status("claude", "Sign-in ready");
     } catch (error) {
-      busy = false;
       status("claude", error.message, true);
     }
   });
@@ -130,38 +151,55 @@ export const dashboardScript = `(() => {
         flowId: claudeFlow.flowId, code: byId("claude-oauth-code").value.trim(),
       });
       claudeFlow = null;
-      status("claude", accountLabel(data));
-      setTimeout(() => location.reload(), 700);
+      finishOAuth("claude", data, "claude-oauth-code");
     } catch (error) {
       status("claude", error.message, true);
     }
   });
 
   const checkCodex = async () => {
-    if (!codexFlow) return;
+    if (!codexFlow || codexChecking) return;
+    const flow = codexFlow;
+    codexChecking = true;
     try {
-      const data = await request("/admin/oauth/" + encodeURIComponent(codexFlow.flowId));
+      const data = await request("/admin/oauth/" + encodeURIComponent(flow.flowId));
+      if (codexFlow !== flow) return;
       if (data.status === "pending") {
         status("codex", "Waiting for sign-in…");
         return;
       }
-      clearInterval(codexTimer);
-      codexTimer = null;
-      codexFlow = null;
+      clearCodexFlow();
       if (data.status === "completed") {
-        status("codex", accountLabel(data));
-        setTimeout(() => location.reload(), 700);
+        finishOAuth("codex", data);
       } else status("codex", data.error || "OAuth failed", true);
     } catch (error) {
-      status("codex", error.message, true);
+      if (codexFlow === flow) {
+        if (Date.parse(flow.expiresAt) <= Date.now()) clearCodexFlow();
+        status("codex", error.message, true);
+      }
+    } finally {
+      codexChecking = false;
     }
   };
+  const clearCodexFlow = () => {
+    clearInterval(codexTimer);
+    codexTimer = null;
+    codexFlow = null;
+    byId("codex-user-code").textContent = "";
+    byId("codex-oauth-complete").disabled = true;
+    const link = byId("codex-oauth-link");
+    link.hidden = true;
+    link.removeAttribute("href");
+  };
 
-  byId("codex-oauth-start").addEventListener("click", async () => {
-    busy = true;
+  byId("codex-oauth-start").addEventListener("click", async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
     status("codex", "Starting…");
     try {
-      codexFlow = await post("/admin/codex/oauth/start", { name: byId("codex-account-name").value.trim() || undefined });
+      const flow = await post("/admin/codex/oauth/start", { name: byId("codex-account-name").value.trim() || undefined });
+      clearCodexFlow();
+      codexFlow = flow;
       const link = byId("codex-oauth-link");
       link.href = codexFlow.verificationUrl;
       link.hidden = false;
@@ -170,14 +208,14 @@ export const dashboardScript = `(() => {
       status("codex", "Waiting for sign-in…");
       codexTimer = setInterval(checkCodex, 2000);
     } catch (error) {
-      busy = false;
       status("codex", error.message, true);
+    } finally {
+      button.disabled = false;
     }
   });
   byId("codex-oauth-complete").addEventListener("click", checkCodex);
 
   byId("chatgpt-oauth-start").addEventListener("click", async () => {
-    busy = true;
     status("chatgpt", "Starting…");
     try {
       chatgptFlow = await post("/admin/chatgpt/oauth/start", { name: byId("chatgpt-account-name").value.trim() || undefined });
@@ -196,17 +234,14 @@ export const dashboardScript = `(() => {
         flowId: chatgptFlow.flowId, callbackUrl: byId("chatgpt-callback-url").value.trim(),
       });
       chatgptFlow = null;
-      status("chatgpt", accountLabel(data));
-      setTimeout(() => location.reload(), 700);
+      finishOAuth("chatgpt", data, "chatgpt-callback-url");
     } catch (error) { status("chatgpt", error.message, true); }
   });
 
   if (!token) {
-    busy = true;
     for (const button of document.querySelectorAll(".oauth button")) button.disabled = true;
     status("claude", "PROXY_API_KEY is not configured", true);
     status("codex", "PROXY_API_KEY is not configured", true);
     status("chatgpt", "PROXY_API_KEY is not configured", true);
   }
-  setTimeout(() => { if (!busy) location.reload(); }, 30000);
 })();`;

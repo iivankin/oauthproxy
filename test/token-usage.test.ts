@@ -108,6 +108,27 @@ test("dashboard renders token totals and charts without leaking OAuth credential
   for (const secret of ["a-access", "b-access", "a-refresh"]) expect(html).not.toContain(secret);
 });
 
+test("dashboard refresh returns fresh account rows and omits unchanged charts", async () => {
+  const f = await setup();
+  f.options.onTokenUsage = () => Response.json(profile);
+  const page = await (await fetch(`${f.url}dashboard`)).text();
+  const version = page.match(/id="dashboard-activity" data-version="([a-f0-9]+)"/)![1];
+  const url = `${f.url}dashboard?refresh=1&activity=${version}`;
+  await f.accounts.store.update(data => { data.accounts[0]!.name = "<Update>"; });
+  const response = await fetch(url);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  const changed = await response.json();
+  expect(changed.parts.accounts).toContain("&lt;Update&gt;");
+  expect(changed.versions.activity).toBe(version); // The chart uses the account identity.
+  expect(changed.parts.activity).toBeUndefined();
+
+  await f.accounts.store.update(data => { data.accounts[0]!.disabled = true; });
+  const disabled = await (await fetch(url)).json();
+  expect(disabled.versions.activity).not.toBe(version);
+  expect(disabled.parts.accounts).toContain("Disabled");
+  expect(disabled.parts.activity).toContain("1 / 1 accounts");
+});
+
 test("profile rejection or invalid stats leave account quota and admission intact", async () => {
   const f = await setup();
   f.options.onTokenUsage = request => request.headers.get("authorization") === "Bearer a-access"

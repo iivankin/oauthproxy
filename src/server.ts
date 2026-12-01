@@ -40,7 +40,8 @@ export function serve(accounts: Accounts, hostname = "127.0.0.1", port = 3000, k
       const origin = publicOrigin(request, url);
       // Deliberately public; protect this route at the reverse proxy when exposing the server.
       if (path === "/dashboard" && request.method === "GET") {
-        return dashboard(accounts, codex, stats, key, origin, chatgpt);
+        return dashboard(accounts, codex, stats, key, origin, chatgpt,
+          url.searchParams.has("refresh") ? url.searchParams : undefined);
       }
       if (path.startsWith("/admin/") && !key)
         return proxyError(503, "Set PROXY_API_KEY to enable admin routes");

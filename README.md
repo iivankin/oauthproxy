@@ -8,7 +8,7 @@ One Bun server for Claude, legacy Codex, and ChatGPT plan sharing.
 - `WS /v1/responses` — Codex WebSocket forwarding; one account per connection.
 - `POST` and `WS /chatgpt/v1/responses` — Sign in with ChatGPT through the public Responses API.
 - Provider models and accounts: `/claude/...`, `/codex/...`, `/chatgpt/...`.
-- `GET /dashboard` — public HTML dashboard: accounts, quotas, in-memory HTTP/WS transport counters. No authentication, even with `PROXY_API_KEY`; restrict access in nginx. Refreshes every 30s.
+- `GET /dashboard` — public HTML dashboard: accounts, quotas, in-memory HTTP/WS transport counters. No authentication, even with `PROXY_API_KEY`; restrict access in nginx. Updates data every 30s while visible.
 - Admin OAuth: `POST /admin/{claude,codex,chatgpt}/oauth/start`, `POST /admin/{claude,chatgpt}/oauth/complete`, and `GET /admin/oauth/<flow-id>`. These routes require `PROXY_API_KEY`; credentials stay server-side.
 
 ## Quick start
