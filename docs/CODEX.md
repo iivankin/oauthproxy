@@ -63,7 +63,9 @@ Each HTTP request uses the durable session/model binding while its account remai
 
 Send `access_programs.cyber` as `daybreak_blue` or `daybreak_red` in an HTTP SSE request or WebSocket `response.create`. The proxy requires both verified Cyber access on the OAuth account and an explicit program entry for the model in that account's catalog. Quota failover stays within the eligible pool. When an explicit program selection includes a previous response ID or encrypted context, the request stays on its account. If that account cannot serve the request, start a new chat.
 
-`standard` and omitted selections use ordinary routing. `GET /codex/v1/models` combines verified program availability across accounts. A Daybreak request can replace an idle upstream WebSocket with one on an eligible account, while keeping the downstream connection open.
+`GET /codex/v1/models` combines verified program availability across accounts. A Daybreak request can replace an idle upstream WebSocket with one on an eligible account, while keeping the downstream connection open.
+
+Set `http_headers = { "x-oaproxy-require-daybreak" = "true" }` on a dedicated Codex provider to reject requests that omit Daybreak or select `standard`. This applies to SSE and every WebSocket `response.create`, including prewarm. Models named `gpt-daybreak-*` always require an explicit Daybreak program. Other requests with an omitted or `standard` selection use ordinary routing.
 
 HTTP errors retain status/body/retry headers. HTTP 401 triggers one refresh/retry on the same account. Confirmed quota exhaustion can transparently retry full input without `previous_response_id` before any bytes are forwarded, once per account. Generic 429, 5xx, refusals and errors after streaming starts are not replayed. Canceling the client request cancels upstream. Require a terminal event; HTTP 200 or EOF alone does not prove success. The proxy does not impose an HTTP request-body size limit; ingress and upstream limits still apply. Upstream request timeout: 10 minutes.
 

@@ -41,6 +41,12 @@ export function daybreakProgram(selection: typeof programs[number] | undefined):
   return selection === "standard" ? undefined : selection;
 }
 
+export function requiresDaybreak(headers: Headers, model: unknown) {
+  return headers.has("x-oaproxy-require-daybreak") || (typeof model === "string" && model.startsWith("gpt-daybreak-"));
+}
+
+export const MISSING_DAYBREAK = "This request requires an explicit Daybreak program in access_programs.cyber";
+
 const modelAccessSchema = z.object({ cyber: z.array(z.string()) }).passthrough();
 export function modelAccess(value: unknown) {
   return modelAccessSchema.safeParse(value).data;

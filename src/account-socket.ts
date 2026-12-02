@@ -1,9 +1,11 @@
 import type { RelayClient, SocketRelay } from "./codex/relay.ts";
 import { MAX_PAYLOAD, connectUpstream } from "./codex/websocket.ts";
+import { logForward, type Provider } from "./stats.ts";
 
 type Frame = string | Buffer;
 type Upstream = Awaited<ReturnType<typeof connectUpstream>>;
 type Options = {
+  provider: Provider;
   choose(model: string | undefined, excluded: ReadonlySet<string>, request: Record<string, unknown>): Promise<string>;
   connect(account: string, signal: AbortSignal): Promise<Upstream>;
   error(cause: unknown): Response;
@@ -75,13 +77,22 @@ export class AccountSocket implements SocketRelay {
         }
         await this.replace(frame, new Set([this.account]));
       }
-      if (!this.ended) { this.remember(frame, request); this.upstream.relay.send(frame); }
+      if (!this.ended) {
+        this.remember(frame, request);
+        this.forward(frame, request);
+      }
     }).catch(async cause => {
       if (this.ended) return;
       await this.emitError(this.options.error(cause), event(frame).stream_id);
       // No replay and no credential rotation for ordinary account/transport errors.
       this.close(1011, "Upstream account or connection failed");
     }).finally(() => { this.pendingBytes -= size; });
+  }
+
+  private forward(frame: Frame, request: Record<string, unknown>) {
+    if (this.ended) return;
+    this.upstream.relay.send(frame, request.type === "response.create"
+      ? () => logForward(this.options.provider, "WS", this.account) : undefined);
   }
 
   private async route(request: Record<string, unknown>) {
@@ -150,7 +161,7 @@ export class AccountSocket implements SocketRelay {
             await this.replace(request.frame, request.attempted);
             request.attempted.add(this.account);
             request.started = false;
-            this.upstream.relay.send(request.frame);
+            this.forward(request.frame, original);
           } catch {
             this.forget(key!);
             this.deliver(frame); // No alternative: retain the original upstream error.

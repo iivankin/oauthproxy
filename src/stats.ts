@@ -5,6 +5,10 @@ export type Counter = {
   total: number; active: number; completed: number; errors: number; cancelled: number;
 };
 
+export function logForward(provider: Provider, transport: Counter["transport"], account: string) {
+  console.log(`[forward] ${JSON.stringify({ provider, transport, account })}`);
+}
+
 export class Stats {
   readonly since = new Date();
   private readonly counters = new Map<string, Counter>();
@@ -39,6 +43,7 @@ export class Stats {
     };
     try {
       signal.throwIfAborted();
+      logForward(provider, "HTTP", account);
       const response = await call();
       if (!response.ok || !response.body) {
         finish(response.ok ? "completed" : "errors");

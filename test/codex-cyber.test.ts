@@ -72,6 +72,35 @@ test("Daybreak quota retry never enters the ordinary pool", async () => {
   expect(inference(f).map(call => call.headers.authorization)).toEqual(["Bearer a-access"]);
 });
 
+test("strict Daybreak clients cannot send unmarked requests to the ordinary pool", async () => {
+  const f = await setup();
+  const strict = { "x-oaproxy-require-daybreak": "true" };
+  const { socket } = await openSocket(f.wsUrl, strict);
+  const sseHeaders = { authorization: "Bearer local-key", "content-type": "application/json", "session-id": "strict" };
+  for (const [headers, model, access] of [
+    [strict, "test-model", {}],
+    [strict, "test-model", { access_programs: { cyber: "standard" } }],
+    [{}, "gpt-daybreak-blue-latest", {}],
+  ] as const) {
+    const body = JSON.stringify({ model, input: userInput, stream: true, ...access });
+    const response = await fetch(`${f.url}v1/responses`, {
+      method: "POST", headers: { ...sseHeaders, ...headers }, body,
+    });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.message).toContain("requires an explicit Daybreak program");
+  }
+  for (const selection of [{}, { access_programs: { cyber: "standard" } }, { generate: false }]) {
+    const result = once(socket, "message");
+    socket.send(JSON.stringify({ type: "response.create", model: "test-model", input: userInput, ...selection }));
+    expect(JSON.parse((await result)[0].toString())).toMatchObject({
+      type: "error", status: 400, error: { message: expect.stringContaining("requires an explicit Daybreak program") },
+    });
+  }
+  expect(inference(f)).toHaveLength(0);
+  expect(f.frames).toHaveLength(0);
+  socket.close();
+});
+
 test("program changes cannot move account-bound context to different credentials", async () => {
   const f = await setup();
   f.verifiedAccess.set("Bearer b-access", grant("tac1"));

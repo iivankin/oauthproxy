@@ -93,7 +93,7 @@ export async function upgrade(accounts: Accounts, request: Request, server: Serv
   const id = await accounts.choose();
   request.signal.throwIfAborted();
   const upstream = await connect(id, request.signal);
-  relay = new AccountSocket(id, upstream, { choose: (model, excluded) => accounts.choose(model, undefined, excluded),
+  relay = new AccountSocket(id, upstream, { provider: "ChatGPT", choose: (model, excluded) => accounts.choose(model, undefined, excluded),
     connect, error: upstreamError, quota: event => responseError(event)?.code === limitCode });
   if (request.signal.aborted) { relay.close(1001, "Client disconnected"); return error(499, "Client disconnected"); }
   const headers = responseHeaders(upstream.headers, true);

@@ -6,7 +6,7 @@ import { Stats } from "../stats.ts";
 import { sessionId as extractSessionId, MISSING_SESSION } from "../session-id.ts";
 import { responseError } from "../responses-events.ts";
 import { quotaFailover } from "../quota-failover.ts";
-import { cyberSelectionSchema, daybreakProgram, hasAccountContext } from "./cyber.ts";
+import { cyberSelectionSchema, daybreakProgram, hasAccountContext, MISSING_DAYBREAK, requiresDaybreak } from "./cyber.ts";
 
 const requestSchema = z.object({
   model: z.string().min(1), input: z.union([z.string(), z.array(z.unknown())]), stream: z.literal(true),
@@ -24,6 +24,7 @@ export async function streamResponses(accounts: Accounts, request: Request, stat
   if (!selection.success) return proxyError(400, "Invalid access_programs.cyber");
   const program = selection.data.access_programs?.cyber;
   const cyber = daybreakProgram(program);
+  if (!cyber && requiresDaybreak(request.headers, parsed.data.model)) return proxyError(400, MISSING_DAYBREAK);
   const keepAccount = program !== undefined && hasAccountContext(parsed.data.input, parsed.data.previous_response_id);
   const sessionId = extractSessionId(request.headers, raw);
   if (!sessionId) { console.warn(`[codex] ${MISSING_SESSION}`); return proxyError(400, MISSING_SESSION); }

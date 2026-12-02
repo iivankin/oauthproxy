@@ -66,11 +66,12 @@ export class NativeRelay {
     if (written === 0 && size > 0) this.overflow();
   }
 
-  send(frame: Frame) {
+  send(frame: Frame, onForward?: () => void) {
     try { frame = this.transform?.(frame) ?? frame; }
     catch { this.client?.close(1008, "Invalid response.create event"); return; }
     if (this.upstream.readyState !== WebSocket.OPEN) { this.client?.close(1011, "Upstream is not open"); return; }
     if (Buffer.byteLength(frame) + this.upstream.bufferedAmount > this.limit) { this.overflow(); return; }
+    onForward?.();
     this.upstream.send(frame, { binary: typeof frame !== "string" }, error => {
       if (error) { this.upstream.terminate(); this.client?.terminate(); }
     });

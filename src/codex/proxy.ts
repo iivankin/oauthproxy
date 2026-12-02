@@ -9,7 +9,7 @@ import { Stats } from "../stats.ts";
 import { sessionId as extractSessionId } from "../session-id.ts";
 import { AccountSocket } from "../account-socket.ts";
 import { responseError } from "../responses-events.ts";
-import { cyberSelectionSchema, daybreakProgram, hasAccountContext } from "./cyber.ts";
+import { cyberSelectionSchema, daybreakProgram, hasAccountContext, MISSING_DAYBREAK, requiresDaybreak } from "./cyber.ts";
 
 export function proxyError(status: number, message: string) {
   return Response.json({ error: { type: "proxy_error", message } }, { status, headers: { "cache-control": "no-store" } });
@@ -59,6 +59,7 @@ export async function upgrade(accounts: Accounts, request: Request, server: Serv
   request.signal.throwIfAborted();
   const upstream = await connect(id, request.signal);
   relay = new AccountSocket(id, upstream, {
+    provider: "Codex",
     choose: (model, excluded, request) => {
       const selection = cyberSelectionSchema.safeParse(request);
       const cyber = daybreakProgram(selection.data?.access_programs?.cyber);
@@ -66,12 +67,12 @@ export async function upgrade(accounts: Accounts, request: Request, server: Serv
     }, connect, error: upstreamError,
     quota: event => { const error = responseError(event); return error?.type === "usage_limit_reached" || error?.code === "usage_limit_reached"; },
     async routeCreate(request, current, quotaEnded) {
-      if (!("access_programs" in request)) return;
       const parsed = cyberSelectionSchema.safeParse(request);
       if (!parsed.success) return proxyError(400, "Invalid access_programs.cyber");
       const program = parsed.data.access_programs?.cyber;
       const cyber = daybreakProgram(program);
       const model = request.model;
+      if (!cyber && requiresDaybreak(headers, model)) return proxyError(400, MISSING_DAYBREAK);
       if (cyber && (typeof model !== "string" || !model)) return proxyError(400, "Daybreak requires a model");
       if (!quotaEnded && cyber && typeof model === "string" &&
           await accounts.supportsCyber(current, model, cyber).catch(() => false)) return;
